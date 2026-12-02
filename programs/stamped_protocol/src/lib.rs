@@ -1,5 +1,5 @@
 //! StampedFi Proof-of-Conviction Protocol (STP-1) — Pinocchio Solana Program
-//! Issuer: STAMPED Labs, Inc. (stampedfi.com / stampedfi.io)
+//! Issuer: StampedFi (stampedfi.com / stampedfi.io)
 //!
 //! Designed for Solana Transaction v1 (SIMD-0296 / SIMD-0385, 4,096-byte atomic payloads):
 //!   0 = InitializeRegistry: creates protocol config PDA with admin, authorized issuer, treasury, and B2B stamp fee
