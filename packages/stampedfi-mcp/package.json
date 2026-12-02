@@ -2,6 +2,7 @@
   "name": "@stampedfi/mcp",
   "version": "0.1.0",
   "license": "MIT",
+  "author": "StampedFi",
   "description": "Official Model Context Protocol (MCP) server for StampedFi Trust & Signal Protocol — verify Solana token safety, query Seeker SGT human theses, validate Zero-Dox holder receipts, and build Stamp Shield guarded swaps.",
   "type": "module",
   "main": "./dist/index.js",
