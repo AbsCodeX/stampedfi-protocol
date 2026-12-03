@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import bs58 from 'bs58';
 import {
   CARD_GENOME_V1_BYTES,
@@ -11,6 +12,16 @@ import {
  *
  * Byte-for-byte compatible with `programs/stamped_protocol/src/lib.rs`.
  */
+
+/** Real Ed25519 Program ID for `stamped_protocol` (`programs/stamped_protocol/src/lib.rs` `ID`). */
+export const STAMPED_PROTOCOL_PROGRAM_ID = '4F8FPYNNJNntb4RtfNxXm24X8Ypi3aHhiQKxnQfgAns8' as const;
+export const STAMPED_PROTOCOL_PROGRAM_ID_BYTES = Uint8Array.from([
+  0x30, 0x31, 0x63, 0x35, 0x92, 0x74, 0x62, 0x1a,
+  0xdd, 0x76, 0x11, 0x09, 0xd1, 0x6b, 0x8f, 0xeb,
+  0xb4, 0x43, 0xf2, 0xc2, 0x5b, 0xfc, 0x6c, 0x35,
+  0xca, 0x31, 0x59, 0xda, 0x67, 0x75, 0xf0, 0x87,
+]);
+export const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111' as const;
 
 export const SOLANA_TX_V1_MAX_BYTES = 4096;
 export const SOLANA_TX_V1_MAX_ACCOUNTS = 64;
@@ -128,21 +139,245 @@ export function encodeMintAtomicStampIxData(params: {
 
 /** Instruction 2 (45 bytes): tag(1) | batch_id(u64 LE) | merkle_root(32) | leaf_count(u32 LE) */
 export function encodeAnchorMerkleBatchIxData(params: {
-  batchId: bigint;
+  batchId: bigint | number;
   merkleRootHex: string;
   leafCount: number;
 }): Uint8Array {
-  if (params.batchId < 0n) throw new Error('invalid_batch_id');
+  const batchIdBig = typeof params.batchId === 'number'
+    ? (Number.isSafeInteger(params.batchId) ? BigInt(params.batchId) : -1n)
+    : params.batchId;
+  if (batchIdBig < 0n || batchIdBig > 0xffff_ffff_ffff_ffffn) throw new Error('invalid_batch_id');
   if (!Number.isInteger(params.leafCount) || params.leafCount < 1 || params.leafCount > 0xffff_ffff) {
     throw new Error('invalid_leaf_count');
   }
   const out = new Uint8Array(45);
   const view = new DataView(out.buffer);
   out[0] = STP1_IX_TAG.AnchorMerkleBatch;
-  view.setBigUint64(1, params.batchId, true);
+  view.setBigUint64(1, batchIdBig, true);
   out.set(decodeHex32(params.merkleRootHex, 'merkle_root'), 9);
   view.setUint32(41, params.leafCount, true);
   return out;
+}
+
+const ED25519_P = (1n << 255n) - 19n;
+const ED25519_D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+const ED25519_SQRT_M1 = 19681161376707505956807079304988542015446066515923890162744021073123829784752n;
+const PDA_MARKER = new TextEncoder().encode('ProgramDerivedAddress');
+
+function modField(a: bigint): bigint {
+  const r = a % ED25519_P;
+  return r < 0n ? r + ED25519_P : r;
+}
+
+function modPowField(base: bigint, exp: bigint): bigint {
+  let res = 1n;
+  let b = modField(base);
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) res = (res * b) % ED25519_P;
+    b = (b * b) % ED25519_P;
+    e >>= 1n;
+  }
+  return res;
+}
+
+/** RFC 8032 compressed Ed25519 point decompression check for Solana PDA off-curve verification. */
+function isOnEd25519Curve(bytes: Uint8Array): boolean {
+  if (bytes.length !== 32) return false;
+  let raw = 0n;
+  for (let i = 31; i >= 0; i--) {
+    raw = (raw << 8n) | BigInt(bytes[i]);
+  }
+  const sign = Number((raw >> 255n) & 1n);
+  const y = raw & ((1n << 255n) - 1n);
+  if (y >= ED25519_P) return false;
+  const y2 = (y * y) % ED25519_P;
+  const u = modField(y2 - 1n);
+  const v = modField(ED25519_D * y2 + 1n);
+  const v3 = (((v * v) % ED25519_P) * v) % ED25519_P;
+  const v7 = (((v3 * v3) % ED25519_P) * v) % ED25519_P;
+  const uv7 = (u * v7) % ED25519_P;
+  let x = (((u * v3) % ED25519_P) * modPowField(uv7, (ED25519_P - 5n) / 8n)) % ED25519_P;
+  const vx2 = (v * ((x * x) % ED25519_P)) % ED25519_P;
+  if (vx2 !== u) {
+    if (vx2 === modField(-u)) {
+      x = (x * ED25519_SQRT_M1) % ED25519_P;
+    } else {
+      return false;
+    }
+  }
+  if (x === 0n && sign === 1) return false;
+  return true;
+}
+
+/** Deterministic offline Solana PDA derivation (`find_program_address`) for `stamped_protocol`. */
+export function findStp1ProgramAddress(
+  seeds: readonly Uint8Array[],
+  programId: string = STAMPED_PROTOCOL_PROGRAM_ID
+): { address: string; bump: number } {
+  const progBytes = decodePubkey32(programId, 'program');
+  for (let bump = 255; bump >= 0; bump--) {
+    const hash = createHash('sha256');
+    for (const seed of seeds) {
+      if (seed.length > 32) throw new Error('pda_seed_too_long');
+      hash.update(seed);
+    }
+    hash.update(Uint8Array.of(bump));
+    hash.update(progBytes);
+    hash.update(PDA_MARKER);
+    const candidate = new Uint8Array(hash.digest());
+    if (!isOnEd25519Curve(candidate)) {
+      return { address: bs58.encode(candidate), bump };
+    }
+  }
+  throw new Error('unable_to_find_stp1_pda');
+}
+
+export function deriveStp1RegistryPda(programId: string = STAMPED_PROTOCOL_PROGRAM_ID): { address: string; bump: number } {
+  return findStp1ProgramAddress([STP1_REGISTRY_SEED], programId);
+}
+
+export function deriveStp1StampPda(stampId: string, programId: string = STAMPED_PROTOCOL_PROGRAM_ID): { address: string; bump: number } {
+  if (!/^[0-9A-Za-z]{8}$/.test(stampId)) throw new Error('invalid_stamp_id');
+  return findStp1ProgramAddress([STP1_STAMP_SEED, new TextEncoder().encode(stampId)], programId);
+}
+
+export function deriveStp1MerkleBatchPda(
+  batchId: bigint | number,
+  programId: string = STAMPED_PROTOCOL_PROGRAM_ID
+): { address: string; bump: number } {
+  const batchIdBig = typeof batchId === 'number'
+    ? (Number.isSafeInteger(batchId) ? BigInt(batchId) : -1n)
+    : batchId;
+  if (batchIdBig < 0n || batchIdBig > 0xffff_ffff_ffff_ffffn) throw new Error('invalid_batch_id');
+  const batchIdBytes = new Uint8Array(8);
+  new DataView(batchIdBytes.buffer).setBigUint64(0, batchIdBig, true);
+  return findStp1ProgramAddress([STP1_BATCH_SEED, batchIdBytes], programId);
+}
+
+export interface Stp1InstructionAccountMeta {
+  pubkey: string;
+  address: string;
+  isSigner: boolean;
+  isWritable: boolean;
+}
+
+export interface EncodedStp1Instruction {
+  programId: string;
+  programAddress: string;
+  accounts: Stp1InstructionAccountMeta[];
+  data: Uint8Array;
+}
+
+export interface EncodedAnchorMerkleBatchInstruction extends EncodedStp1Instruction {
+  registryPda: string;
+  registryBump: number;
+  batchPda: string;
+  batchBump: number;
+}
+
+export interface EncodedMintAtomicStampInstruction extends EncodedStp1Instruction {
+  registryPda: string;
+  registryBump: number;
+  stampPda: string;
+  stampBump: number;
+}
+
+function makeAccountMeta(pubkey: string, isSigner: boolean, isWritable: boolean): Stp1InstructionAccountMeta {
+  return { pubkey, address: pubkey, isSigner, isWritable };
+}
+
+/**
+ * Builds the full deterministic `AnchorMerkleBatch` (Ix `2`) Solana L1 instruction
+ * against `STAMPED_PROTOCOL_PROGRAM_ID`, deriving `registry_pda` and `batch_pda` offline.
+ *
+ * Accounts order matching `programs/stamped_protocol/src/lib.rs`:
+ *   [0] payer (signer, writable)
+ *   [1] issuer / authority (signer, readonly)
+ *   [2] registry_pda (readonly)
+ *   [3] batch_pda (writable)
+ *   [4] system_program (readonly)
+ */
+export function encodeAnchorMerkleBatchInstruction(params: {
+  batchId: bigint | number;
+  merkleRootHex: string;
+  leafCount: number;
+  authority: string;
+  payer: string;
+  programId?: string;
+}): EncodedAnchorMerkleBatchInstruction {
+  const programId = params.programId ?? STAMPED_PROTOCOL_PROGRAM_ID;
+  decodePubkey32(params.payer, 'payer');
+  decodePubkey32(params.authority, 'authority');
+  const data = encodeAnchorMerkleBatchIxData({
+    batchId: params.batchId,
+    merkleRootHex: params.merkleRootHex,
+    leafCount: params.leafCount,
+  });
+  const registry = deriveStp1RegistryPda(programId);
+  const batch = deriveStp1MerkleBatchPda(params.batchId, programId);
+  return {
+    programId,
+    programAddress: programId,
+    accounts: [
+      makeAccountMeta(params.payer, true, true),
+      makeAccountMeta(params.authority, true, false),
+      makeAccountMeta(registry.address, false, false),
+      makeAccountMeta(batch.address, false, true),
+      makeAccountMeta(SYSTEM_PROGRAM_ID, false, false),
+    ],
+    data,
+    registryPda: registry.address,
+    registryBump: registry.bump,
+    batchPda: batch.address,
+    batchBump: batch.bump,
+  };
+}
+
+/**
+ * Builds the full deterministic `MintAtomicStamp` (Ix `1`) Solana L1 instruction
+ * against `STAMPED_PROTOCOL_PROGRAM_ID`, deriving `registry_pda` and `stamp_pda` offline.
+ */
+export function encodeMintAtomicStampInstruction(params: {
+  partnerId: number;
+  cardGenomeV1: Uint8Array;
+  payer: string;
+  authority: string;
+  callerWallet: string;
+  treasury: string;
+  programId?: string;
+}): EncodedMintAtomicStampInstruction {
+  const programId = params.programId ?? STAMPED_PROTOCOL_PROGRAM_ID;
+  decodePubkey32(params.payer, 'payer');
+  decodePubkey32(params.authority, 'authority');
+  decodePubkey32(params.callerWallet, 'caller_wallet');
+  decodePubkey32(params.treasury, 'treasury');
+  const data = encodeMintAtomicStampIxData({
+    partnerId: params.partnerId,
+    cardGenomeV1: params.cardGenomeV1,
+  });
+  const decodedGenome = decodeCardGenomeV1(params.cardGenomeV1);
+  if (!decodedGenome) throw new Error('invalid_card_genome');
+  const registry = deriveStp1RegistryPda(programId);
+  const stamp = deriveStp1StampPda(decodedGenome.stampId, programId);
+  return {
+    programId,
+    programAddress: programId,
+    accounts: [
+      makeAccountMeta(params.payer, true, true),
+      makeAccountMeta(params.authority, true, false),
+      makeAccountMeta(params.callerWallet, true, false),
+      makeAccountMeta(registry.address, false, true),
+      makeAccountMeta(stamp.address, false, true),
+      makeAccountMeta(params.treasury, false, true),
+      makeAccountMeta(SYSTEM_PROGRAM_ID, false, false),
+    ],
+    data,
+    registryPda: registry.address,
+    registryBump: registry.bump,
+    stampPda: stamp.address,
+    stampBump: stamp.bump,
+  };
 }
 
 /** Instruction 3 (34 bytes): tag(1) | new_status(u8: 1..=4) | exit_tx_sig_sha256(32) */

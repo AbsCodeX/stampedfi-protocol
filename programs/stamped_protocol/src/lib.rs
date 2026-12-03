@@ -12,22 +12,28 @@
 
 use pinocchio::{
     account_info::AccountInfo,
-    entrypoint,
     instruction::{Seed, Signer},
     program_error::ProgramError,
     pubkey::{find_program_address, Pubkey},
     sysvars::{clock::Clock, rent::Rent, Sysvar},
     ProgramResult,
 };
+#[cfg(not(test))]
+use pinocchio::entrypoint;
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 
-/// Deterministic placeholder Program ID for devnet/mainnet keypair deployment (replace via `solana-keygen`).
-pub const ID: Pubkey = [
-    0x53, 0x54, 0x41, 0x4d, 0x50, 0x45, 0x44, 0x46,
-    0x49, 0x50, 0x52, 0x4f, 0x54, 0x4f, 0x43, 0x4f,
-    0x4c, 0x56, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+/// Official StampedFi Proof-of-Conviction Protocol (STP-1) Program ID (`4F8FPYNNJNntb4RtfNxXm24X8Ypi3aHhiQKxnQfgAns8`).
+pub const STAMPED_PROTOCOL_PROGRAM_ID_B58: &str = "4F8FPYNNJNntb4RtfNxXm24X8Ypi3aHhiQKxnQfgAns8";
+
+/// 32-byte Ed25519 public key for `stamped_protocol` (`4F8FPYNNJNntb4RtfNxXm24X8Ypi3aHhiQKxnQfgAns8`).
+pub const STAMPED_PROTOCOL_PROGRAM_ID: Pubkey = [
+    0x30, 0x31, 0x63, 0x35, 0x92, 0x74, 0x62, 0x1a,
+    0xdd, 0x76, 0x11, 0x09, 0xd1, 0x6b, 0x8f, 0xeb,
+    0xb4, 0x43, 0xf2, 0xc2, 0x5b, 0xfc, 0x6c, 0x35,
+    0xca, 0x31, 0x59, 0xda, 0x67, 0x75, 0xf0, 0x87,
 ];
+
+pub const ID: Pubkey = STAMPED_PROTOCOL_PROGRAM_ID;
 
 pub const REGISTRY_SEED: &[u8] = b"stp1-registry";
 pub const STAMP_SEED: &[u8] = b"stp1-stamp";
@@ -437,4 +443,53 @@ fn process_update_holder_status(
     sbuf[228..236].copy_from_slice(&clock.slot.to_le_bytes());
     sbuf[236..268].copy_from_slice(&data[1..33]);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_id_matches_real_ed25519_deploy_keypair() {
+        assert_eq!(ID, STAMPED_PROTOCOL_PROGRAM_ID);
+        assert_eq!(ID.len(), 32);
+        // Must never regress to the ASCII "STAMPEDFIPROTOCOLV1..." placeholder
+        assert_ne!(&ID[0..8], b"STAMPEDF");
+        assert_ne!(&ID[20..32], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(STAMPED_PROTOCOL_PROGRAM_ID_B58, "4F8FPYNNJNntb4RtfNxXm24X8Ypi3aHhiQKxnQfgAns8");
+    }
+
+    #[test]
+    fn process_instruction_enforces_program_id_and_ix_tags() {
+        let wrong_id: Pubkey = [0xAA; 32];
+        assert_eq!(
+            process_instruction(&wrong_id, &[], &[2]),
+            Err(ProgramError::IncorrectProgramId)
+        );
+        assert_eq!(
+            process_instruction(&ID, &[], &[]),
+            Err(ProgramError::Custom(StampedError::InvalidInstruction as u32))
+        );
+        assert_eq!(
+            process_instruction(&ID, &[], &[99]),
+            Err(ProgramError::Custom(StampedError::InvalidInstruction as u32))
+        );
+        // Ix 1 (MintAtomicStamp) and Ix 2 (AnchorMerkleBatch) pass Program ID gate and reach account validation
+        assert_eq!(
+            process_instruction(&ID, &[], &[1]),
+            Err(ProgramError::NotEnoughAccountKeys)
+        );
+        assert_eq!(
+            process_instruction(&ID, &[], &[2]),
+            Err(ProgramError::NotEnoughAccountKeys)
+        );
+    }
+
+    #[test]
+    fn account_and_genome_constants_match_ts_sdk() {
+        assert_eq!(CARD_GENOME_V1_LEN, 168);
+        assert_eq!(REGISTRY_LEN, 121);
+        assert_eq!(STAMP_RECORD_LEN, 276);
+        assert_eq!(MERKLE_BATCH_LEN, 97);
+    }
 }

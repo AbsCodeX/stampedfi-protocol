@@ -8,7 +8,7 @@
  * 4. `stamped-sgt-v1` Solana Mobile Seeker Genesis Token Hardware-Human badges
  * 5. `guardSolanaBlinkUrl` Solana Actions / Blink URL pre-execution safety gate
  */
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import nacl from 'tweetnacl';
 import bs58 from 'bs58';
 
@@ -113,7 +113,7 @@ export interface CallStampPayload {
   schema: typeof CALL_STAMP_SCHEMA;
   /** 8-character Base62 canonical short code (https://stampedfi.com/s/<stampId>) */
   stampId: string;
-  /** Backing UUID of the call/post record */
+  /** Backing UUID of the call/post record, or `"slab:<id>"` / `"trade:<id>"` for Earned Slabs & Trade Receipts */
   postId: string;
   kind: StampKind;
   mint: string;
@@ -121,8 +121,8 @@ export interface CallStampPayload {
   creatorHandle: string | null;
   /** Privacy-preserving SHA-256 commitment of creator wallet + salt (Zero-Dox) */
   walletCommitmentHex: string;
-  /** Landed Solana buy/swap signature proving execution when kind is buy_call/position/closed_pnl */
-  txSignature: string | null;
+  /** Landed Solana buy/swap signature proving execution (null or omitted for Zero-Dox trade receipts) */
+  txSignature?: string | null;
   slot: number | null;
   entryPriceUsd: number | null;
   supplyAtPost: number | null;
@@ -164,7 +164,7 @@ const HEX64_REGEX = /^[0-9a-f]{64}$/;
 const HEX16_REGEX = /^[0-9a-f]{16}$/;
 const SEED_HEX_REGEX = /^[0-9a-fA-F]{64}$/;
 const STAMP_ID_REGEX = /^[0-9A-Za-z]{8}$/;
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const POST_ID_REGEX = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|(?:slab|trade):[A-Za-z0-9:_-]{4,160})$/i;
 const DEFAULT_CLOCK_SKEW_MS = 30_000;
 
 export const tradeAllowedFor = (level: SafetyLevel): boolean => level === 'ok' || level === 'caution' || level === 'risky';
@@ -352,7 +352,7 @@ export function callStampDigest(core: Omit<CallStampPayload, 'digestHex' | 'anch
     symbol: core.symbol,
     creatorHandle: core.creatorHandle,
     walletCommitmentHex: core.walletCommitmentHex,
-    txSignature: core.txSignature,
+    txSignature: core.txSignature ?? null,
     slot: core.slot,
     entryPriceUsd: core.entryPriceUsd,
     supplyAtPost: core.supplyAtPost,
@@ -368,12 +368,18 @@ export function callStampDigest(core: Omit<CallStampPayload, 'digestHex' | 'anch
 
 export function verifyCallStampDigest(stamp: CallStampPayload): boolean {
   if (!stamp || typeof stamp !== 'object' || stamp.schema !== CALL_STAMP_SCHEMA) return false;
-  if (!STAMP_ID_REGEX.test(stamp.stampId) || !UUID_REGEX.test(stamp.postId)) return false;
+  if (!STAMP_ID_REGEX.test(stamp.stampId) || typeof stamp.postId !== 'string' || !POST_ID_REGEX.test(stamp.postId)) return false;
   if (!STAMP_KINDS.includes(stamp.kind)) return false;
   if (!MINT_REGEX.test(stamp.mint) || typeof stamp.symbol !== 'string' || stamp.symbol.length < 1 || stamp.symbol.length > 20) return false;
   if (stamp.creatorHandle !== null && (typeof stamp.creatorHandle !== 'string' || stamp.creatorHandle.length > 64)) return false;
   if (!HEX64_REGEX.test(stamp.walletCommitmentHex) || !HEX64_REGEX.test(stamp.thesisSha256)) return false;
-  if (stamp.txSignature !== null && !SIG_REGEX.test(stamp.txSignature)) return false;
+  if (
+    stamp.txSignature !== null &&
+    stamp.txSignature !== undefined &&
+    (typeof stamp.txSignature !== 'string' || !SIG_REGEX.test(stamp.txSignature))
+  ) {
+    return false;
+  }
   if (stamp.slot !== null && (!Number.isInteger(stamp.slot) || stamp.slot < 0)) return false;
   if (stamp.entryPriceUsd !== null && (!Number.isFinite(stamp.entryPriceUsd) || stamp.entryPriceUsd <= 0)) return false;
   if (stamp.supplyAtPost !== null && (!Number.isFinite(stamp.supplyAtPost) || stamp.supplyAtPost <= 0)) return false;
@@ -399,7 +405,7 @@ export function callStampSigningMessage(stamp: CallStampPayload, kid: string): U
       symbol: stamp.symbol,
       creatorHandle: stamp.creatorHandle,
       walletCommitmentHex: stamp.walletCommitmentHex,
-      txSignature: stamp.txSignature,
+      txSignature: stamp.txSignature ?? null,
       slot: stamp.slot,
       entryPriceUsd: stamp.entryPriceUsd,
       supplyAtPost: stamp.supplyAtPost,
@@ -420,8 +426,9 @@ export function signCallStamp(
   kid = 'sf-ed25519-v1'
 ): SignedCallStamp {
   if (!SEED_HEX_REGEX.test(secretSeedHex)) throw new Error('bad_secret_seed');
-  const digestHex = callStampDigest(core);
-  const full: CallStampPayload = { ...core, digestHex };
+  const normalizedCore = { ...core, txSignature: core.txSignature ?? null };
+  const digestHex = callStampDigest(normalizedCore);
+  const full: CallStampPayload = { ...normalizedCore, digestHex };
   if (!verifyCallStampDigest(full)) throw new Error('invalid_call_stamp');
   const seed = Uint8Array.from(Buffer.from(secretSeedHex, 'hex'));
   const kp = nacl.sign.keyPair.fromSeed(seed);
@@ -458,11 +465,37 @@ export function verifySignedCallStamp(
   }
 }
 
+export interface PixelDnaTagSource {
+  stampId?: string;
+  postId?: string;
+  digestHex: string;
+  signatureBase58: string;
+}
+
 /**
- * Deterministic 48-bit Pixel-DNA signature tag binding an exported card's invisible
- * watermark directly to the signed `stamped-call-v1` envelope.
+ * Computes the 48-bit (12 hex chars) Pixel-DNA signature tag binding an exported card's
+ * invisible watermark directly to the signed `stamped-call-v1` envelope:
+ *
+ * - **Keyed Server Mode (`hmacKey` provided):** Computes HMAC-SHA256 using `hmacKey` over
+ *   `"stp1-pixel-dna-v1|<postId>|<digestHex>|<signatureBase58>"` (matching
+ *   `stampedfi-v2/lib/server/stampProtocol.ts` server watermark binding).
+ * - **Public Offline Mode (`hmacKey` omitted):** Computes deterministic SHA-256 fallback over
+ *   `"stp1-pixel-dna|<stampId>|<digestHex>|<signatureBase58>"` for zero-secret public verification.
  */
-export function computePixelDnaTagHex(signed: Pick<SignedCallStamp, 'stampId' | 'digestHex' | 'signatureBase58'>): string {
+export function computePixelDnaTagHex(
+  signed: PixelDnaTagSource,
+  hmacKey?: Uint8Array | string
+): string {
+  if (hmacKey !== undefined) {
+    const keyBytes = typeof hmacKey === 'string' ? Buffer.from(hmacKey, 'utf8') : hmacKey;
+    if (keyBytes.byteLength === 0) throw new Error('empty_pixel_dna_hmac_key');
+    if (!signed.postId) throw new Error('missing_post_id_for_keyed_pixel_dna');
+    return createHmac('sha256', keyBytes)
+      .update(`stp1-pixel-dna-v1|${signed.postId}|${signed.digestHex}|${signed.signatureBase58}`, 'utf8')
+      .digest('hex')
+      .slice(0, 12); // 48 bits = 6 bytes = 12 hex chars
+  }
+  if (!signed.stampId) throw new Error('missing_stamp_id_for_public_pixel_dna');
   return createHash('sha256')
     .update(`stp1-pixel-dna|${signed.stampId}|${signed.digestHex}|${signed.signatureBase58}`, 'utf8')
     .digest('hex')

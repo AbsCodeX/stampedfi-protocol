@@ -1,20 +1,28 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import nacl from 'tweetnacl';
 import bs58 from 'bs58';
+import { address, getProgramDerivedAddress } from '@solana/kit';
 import {
   CALL_STAMP_SCHEMA,
   CALLER_PASSPORT_SCHEMA,
   CARD_GENOME_V1_BYTES,
+  POST_ID_REGEX,
   SAS_CALLER_PASSPORT_BINARY_BYTES,
   SAS_SCHEMA,
   SEEKER_SGT_GROUP_ADDRESS,
   SGT_SCHEMA,
+  STAMPED_PROTOCOL_PROGRAM_ID,
+  STAMPED_PROTOCOL_PROGRAM_ID_BYTES,
   STP1_BATCH_DISCRIMINATOR,
+  STP1_BATCH_SEED,
   STP1_HOLDER_STATUS,
   STP1_MERKLE_BATCH_LEN,
+  STP1_REGISTRY_SEED,
   STP1_STAMP_DISCRIMINATOR,
   STP1_STAMP_RECORD_LEN,
+  STP1_STAMP_SEED,
+  SYSTEM_PROGRAM_ID,
   TIER_SCHEMA,
   attestationDigest,
   computePixelDnaTagHex,
@@ -23,9 +31,14 @@ import {
   decodeMerkleBatchV1Account,
   decodeSasCallerPassportV1,
   decodeStampRecordV1Account,
+  deriveStp1MerkleBatchPda,
+  deriveStp1RegistryPda,
+  deriveStp1StampPda,
+  encodeAnchorMerkleBatchInstruction,
   encodeAnchorMerkleBatchIxData,
   encodeCardGenomeV1,
   encodeInitializeRegistryIxData,
+  encodeMintAtomicStampInstruction,
   encodeMintAtomicStampIxData,
   encodeSasCallerPassportV1,
   encodeUpdateHolderStatusIxData,
@@ -175,6 +188,103 @@ describe('@stampedfi/sas-verifier', () => {
     expect(decoded?.slot).toBe(451_892_104);
     expect(decoded?.artPhashHex).toBe('a1b2c3d4e5f60718');
     expect(computePixelDnaTagHex(signed)).toMatch(/^[0-9a-f]{12}$/);
+  });
+
+  it('verifies Earned Slabs (slab:...), Trade Receipts (trade:...), Zero-Dox txSignature omission, and keyed Pixel-DNA HMAC parity', async () => {
+    const slabStamp = signCallStamp(
+      {
+        schema: CALL_STAMP_SCHEMA,
+        stampId: 'Sl4b9Q2w',
+        postId: 'slab:bonk_2026_q4_0001',
+        kind: 'position',
+        mint: BONK_MINT,
+        symbol: 'BONK',
+        creatorHandle: 'abigail',
+        walletCommitmentHex: sha256Hex('wallet-slab-1'),
+        txSignature: '4'.repeat(88),
+        slot: 451_900_001,
+        entryPriceUsd: 0.000031,
+        supplyAtPost: 74_900_000_000_000,
+        entryMcapUsd: 2_180_000_000,
+        holderTier: 'Shark',
+        thesisSha256: sha256Hex('Earned Verified Buyer Foil Slab'),
+        artPhashHex: '1122334455667788',
+        horizonDays: 30,
+        issuedAt: '2026-12-02T12:00:00.000Z',
+      },
+      SEED_HEX
+    );
+    expect(POST_ID_REGEX.test(slabStamp.postId)).toBe(true);
+    expect(verifySignedCallStamp(slabStamp, { expectedIssuerPubkey: ISSUER_PUBKEY })).toBe(true);
+    expect(decodeCardGenomeV1(encodeCardGenomeV1(slabStamp))?.stampId).toBe('Sl4b9Q2w');
+
+    // Zero-Dox standalone Trade Receipt with txSignature: null and omitted (undefined) envelope verification
+    const tradeReceiptNull = signCallStamp(
+      {
+        schema: CALL_STAMP_SCHEMA,
+        stampId: 'Tr8d3Z9p',
+        postId: 'trade:jito_shield:9f8e7d6c5b4a',
+        kind: 'closed_pnl',
+        mint: BONK_MINT,
+        symbol: 'BONK',
+        creatorHandle: null,
+        walletCommitmentHex: sha256Hex('wallet-zero-dox-trade'),
+        txSignature: null,
+        slot: null,
+        entryPriceUsd: 0.000025,
+        supplyAtPost: null,
+        entryMcapUsd: 1_870_000_000,
+        holderTier: 'Dolphin',
+        thesisSha256: sha256Hex('Zero-Dox verified 2.4x exit'),
+        artPhashHex: null,
+        horizonDays: 1,
+        issuedAt: '2026-12-02T12:05:00.000Z',
+      },
+      SEED_HEX
+    );
+    expect(verifySignedCallStamp(tradeReceiptNull, { expectedIssuerPubkey: ISSUER_PUBKEY })).toBe(true);
+
+    // Also verify when txSignature property is omitted (`undefined`) in public JSON envelope
+    const omittedEnvelope = { ...tradeReceiptNull };
+    delete (omittedEnvelope as { txSignature?: string | null }).txSignature;
+    expect(verifySignedCallStamp(omittedEnvelope, { expectedIssuerPubkey: ISSUER_PUBKEY })).toBe(true);
+
+    // Reject invalid postId prefixes or too-short suffixes
+    expect(POST_ID_REGEX.test('slab:abc')).toBe(false);
+    expect(POST_ID_REGEX.test('other:123456')).toBe(false);
+    expect(verifySignedCallStamp({ ...slabStamp, postId: 'other:bonk_2026_q4_0001' }, { expectedIssuerPubkey: ISSUER_PUBKEY })).toBe(false);
+
+    // Keyed HMAC-SHA256 Pixel-DNA tag parity (Node HMAC & WebCrypto SubtleCrypto) vs public SHA-256 fallback
+    const hmacSecret = 'stampedfi-pixel-dna-test-hmac-key-2026';
+    const expectedHmacHex = createHmac('sha256', hmacSecret)
+      .update(`stp1-pixel-dna-v1|${slabStamp.postId}|${slabStamp.digestHex}|${slabStamp.signatureBase58}`, 'utf8')
+      .digest('hex')
+      .slice(0, 12);
+
+    const tagFromStringKey = computePixelDnaTagHex(slabStamp, hmacSecret);
+    const tagFromBytesKey = computePixelDnaTagHex(slabStamp, new TextEncoder().encode(hmacSecret));
+    const publicFallbackTag = computePixelDnaTagHex(slabStamp);
+
+    expect(tagFromStringKey).toBe(expectedHmacHex);
+    expect(tagFromBytesKey).toBe(expectedHmacHex);
+    expect(publicFallbackTag).toMatch(/^[0-9a-f]{12}$/);
+    expect(tagFromStringKey).not.toBe(publicFallbackTag);
+
+    // Cross-verify against WebCrypto SubtleCrypto HMAC-SHA256
+    const webKey = await globalThis.crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(hmacSecret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const webMac = await globalThis.crypto.subtle.sign(
+      'HMAC',
+      webKey,
+      new TextEncoder().encode(`stp1-pixel-dna-v1|${slabStamp.postId}|${slabStamp.digestHex}|${slabStamp.signatureBase58}`)
+    );
+    const webMacHex = Buffer.from(webMac).toString('hex').slice(0, 12);
+    expect(tagFromStringKey).toBe(webMacHex);
   });
 
   it('guards Solana Actions / Blink URLs against HTTP downgrade, unsigned payloads, and blocked honeypots', () => {
@@ -389,6 +499,63 @@ describe('@stampedfi/mcp', () => {
     expect(batchIx.length).toBe(45);
     expect(batchIx[0]).toBe(2);
 
+    // 1b. Real Ed25519 STAMPED_PROTOCOL_PROGRAM_ID & full L1 instruction builders (Ix 1 + Ix 2)
+    expect(STAMPED_PROTOCOL_PROGRAM_ID).toBe('4F8FPYNNJNntb4RtfNxXm24X8Ypi3aHhiQKxnQfgAns8');
+    expect(bs58.decode(STAMPED_PROTOCOL_PROGRAM_ID)).toEqual(STAMPED_PROTOCOL_PROGRAM_ID_BYTES);
+    expect(STAMPED_PROTOCOL_PROGRAM_ID_BYTES.length).toBe(32);
+
+    const fullAnchorIx = encodeAnchorMerkleBatchInstruction({
+      batchId: 7n,
+      merkleRootHex: 'ab'.repeat(32),
+      leafCount: 250,
+      authority: ISSUER_PUBKEY,
+      payer: BONK_MINT,
+    });
+    expect(fullAnchorIx.programId).toBe(STAMPED_PROTOCOL_PROGRAM_ID);
+    expect(fullAnchorIx.programAddress).toBe(STAMPED_PROTOCOL_PROGRAM_ID);
+    expect(fullAnchorIx.data).toEqual(batchIx);
+    expect(fullAnchorIx.accounts).toHaveLength(5);
+    expect(fullAnchorIx.accounts[0]).toMatchObject({ pubkey: BONK_MINT, isSigner: true, isWritable: true });
+    expect(fullAnchorIx.accounts[1]).toMatchObject({ pubkey: ISSUER_PUBKEY, isSigner: true, isWritable: false });
+    expect(fullAnchorIx.accounts[2]).toMatchObject({ pubkey: fullAnchorIx.registryPda, isSigner: false, isWritable: false });
+    expect(fullAnchorIx.accounts[3]).toMatchObject({ pubkey: fullAnchorIx.batchPda, isSigner: false, isWritable: true });
+    expect(fullAnchorIx.accounts[4]).toMatchObject({ pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false });
+
+    // Cross-verify PDA derivation against @solana/kit getProgramDerivedAddress
+    const [kitRegPda, kitRegBump] = await getProgramDerivedAddress({
+      programAddress: address(STAMPED_PROTOCOL_PROGRAM_ID),
+      seeds: [STP1_REGISTRY_SEED],
+    });
+    expect(deriveStp1RegistryPda()).toEqual({ address: kitRegPda, bump: kitRegBump });
+    expect(fullAnchorIx.registryPda).toBe(kitRegPda);
+
+    const batchIdBuf = new Uint8Array(8);
+    new DataView(batchIdBuf.buffer).setBigUint64(0, 7n, true);
+    const [kitBatchPda, kitBatchBump] = await getProgramDerivedAddress({
+      programAddress: address(STAMPED_PROTOCOL_PROGRAM_ID),
+      seeds: [STP1_BATCH_SEED, batchIdBuf],
+    });
+    expect(deriveStp1MerkleBatchPda(7)).toEqual({ address: kitBatchPda, bump: kitBatchBump });
+    expect(fullAnchorIx.batchPda).toBe(kitBatchPda);
+
+    const fullMintIx = encodeMintAtomicStampInstruction({
+      partnerId: 42,
+      cardGenomeV1: genome,
+      payer: BONK_MINT,
+      authority: ISSUER_PUBKEY,
+      callerWallet: ISSUER_PUBKEY,
+      treasury: BONK_MINT,
+    });
+    const [kitStampPda, kitStampBump] = await getProgramDerivedAddress({
+      programAddress: address(STAMPED_PROTOCOL_PROGRAM_ID),
+      seeds: [STP1_STAMP_SEED, new TextEncoder().encode('k9X2mP4q')],
+    });
+    expect(deriveStp1StampPda('k9X2mP4q')).toEqual({ address: kitStampPda, bump: kitStampBump });
+    expect(fullMintIx.programId).toBe(STAMPED_PROTOCOL_PROGRAM_ID);
+    expect(fullMintIx.stampPda).toBe(kitStampPda);
+    expect(fullMintIx.data).toEqual(mintIx);
+    expect(fullMintIx.accounts).toHaveLength(7);
+
     const updateIx = encodeUpdateHolderStatusIxData({ newStatus: STP1_HOLDER_STATUS.Shield2xTrimmed, exitTxSigSha256Hex: 'cd'.repeat(32) });
     expect(updateIx.length).toBe(34);
     expect(updateIx[0]).toBe(3);
@@ -485,8 +652,26 @@ describe('@stampedfi/mcp', () => {
     expect(verifySignedCallerPassport(signedPassport, { expectedIssuerPubkey: ISSUER_PUBKEY, nowMs: FIXED_NOW })).toBe(true);
     expect(verifySignedCallerPassport({ ...signedPassport, stampScore: 999 }, { expectedIssuerPubkey: ISSUER_PUBKEY, nowMs: FIXED_NOW })).toBe(false);
 
-    // MCP tool fetches & offline-verifies caller passport
-    const passportMockFetch = vi.fn(async () => new Response(JSON.stringify({ verified: true, passport: signedPassport }), { status: 200 })) as unknown as typeof fetch;
+    // MCP tool fetches & offline-verifies caller passport against live wall-clock TTL
+    const livePassport = signCallerPassport(
+      {
+        handle: 'abigail',
+        walletCommitmentHex: sha256Hex('wallet-abigail'),
+        stampScore: score.score,
+        tier: score.tier,
+        callerFeeShareBps: score.callerFeeShareBps,
+        totalAuditedCalls: 40,
+        hitRate2xBps: score.hitRate2xBps,
+        holdDisciplineBps: score.holdDisciplineBps,
+        medianMultipleBps: score.medianMultipleBps,
+        humanTier: 3,
+        lastAuditedEpoch: 1035,
+        issuedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
+      },
+      SEED_HEX
+    );
+    const passportMockFetch = vi.fn(async () => new Response(JSON.stringify({ verified: true, passport: livePassport }), { status: 200 })) as unknown as typeof fetch;
     const passportTools = createStampedMcpTools({ expectedIssuerPubkey: ISSUER_PUBKEY, fetchImpl: passportMockFetch });
     const mcpPassport = await passportTools.getCallerPassport('@abigail');
     expect(mcpPassport.verified).toBe(true);
