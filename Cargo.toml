@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "programs/stamped_protocol",
+    "programs/stamped_gifts",
+]
+
+[workspace.dependencies]
+pinocchio = "0.8"
+pinocchio-system = "0.2"
+sha2 = "0.10"
+curve25519-dalek = "4.1"
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1

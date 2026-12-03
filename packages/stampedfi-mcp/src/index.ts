@@ -17,6 +17,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { isAddress } from '@solana/kit';
 import { z } from 'zod';
 import {
+  OFFICIAL_STAMPEDFI_ISSUER_PUBKEY,
   verifySignedCallStamp,
   verifySignedCallerPassport,
   verifySignedSafetyAttestation,
@@ -71,7 +72,8 @@ export interface StampedMcpOptions {
 
 export function createStampedMcpTools(opts: StampedMcpOptions = {}) {
   const baseUrl = (opts.baseUrl ?? process.env.STAMPEDFI_API_URL ?? DEFAULT_STAMPEDFI_ORIGIN).replace(/\/+$/, '');
-  const expectedIssuer = opts.expectedIssuerPubkey ?? process.env.STAMPEDFI_ISSUER_PUBKEY;
+  const expectedIssuer =
+    opts.expectedIssuerPubkey || process.env.STAMPEDFI_ISSUER_PUBKEY || OFFICIAL_STAMPEDFI_ISSUER_PUBKEY;
   const fetchFn = opts.fetchImpl ?? fetch;
 
   return {

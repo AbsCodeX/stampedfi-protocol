@@ -2,8 +2,11 @@ import { createHash } from 'node:crypto';
 import nacl from 'tweetnacl';
 import bs58 from 'bs58';
 import {
+  OFFICIAL_STAMPEDFI_ISSUER_KID,
   SIGNATURE_SCHEME,
   SOLANA_ATTESTATION_SERVICE_PROGRAM_ID,
+  matchesExpectedIssuer,
+  normalizeVerifyOptions,
   type VerifyOptions,
 } from './index.js';
 
@@ -242,9 +245,10 @@ export function callerPassportDigest(core: Omit<CallerPassportPayload, 'digestHe
 export function signCallerPassport(
   input: Omit<CallerPassportPayload, 'schema' | 'sasProgramId' | 'sasLayoutHex' | 'digestHex'>,
   secretSeedHex: string,
-  kid = 'sf-ed25519-2026-q4'
+  kid: string = OFFICIAL_STAMPEDFI_ISSUER_KID
 ): SignedCallerPassport {
   if (!SEED_HEX_REGEX.test(secretSeedHex)) throw new Error('bad_secret_seed');
+  if (typeof kid !== 'string' || kid.length === 0 || kid.length > 64) throw new Error('bad_kid');
   if (!HEX64_REGEX.test(input.walletCommitmentHex)) throw new Error('bad_wallet_commitment');
   const sasLayoutHex = Buffer.from(encodeSasCallerPassportV1(input)).toString('hex');
   const core: Omit<CallerPassportPayload, 'digestHex'> = {
@@ -290,23 +294,23 @@ export function verifySignedCallerPassport(
   expectedIssuerOrOpts?: string | VerifyOptions
 ): boolean {
   try {
-    const opts: VerifyOptions = typeof expectedIssuerOrOpts === 'string'
-      ? { expectedIssuerPubkey: expectedIssuerOrOpts }
-      : expectedIssuerOrOpts ?? {};
+    const opts = normalizeVerifyOptions(expectedIssuerOrOpts);
     const skew = opts.clockSkewMs ?? DEFAULT_CLOCK_SKEW_MS;
     if (!signed || signed.schema !== CALLER_PASSPORT_SCHEMA || signed.signatureScheme !== SIGNATURE_SCHEME) return false;
+    if (typeof signed.kid !== 'string' || signed.kid.length === 0 || signed.kid.length > 64) return false;
     if (signed.sasProgramId !== SOLANA_ATTESTATION_SERVICE_PROGRAM_ID) return false;
     if (!HEX64_REGEX.test(signed.walletCommitmentHex) || !HEX64_REGEX.test(signed.digestHex)) return false;
     const expectedSasHex = Buffer.from(encodeSasCallerPassportV1(signed)).toString('hex');
     if (signed.sasLayoutHex !== expectedSasHex) return false;
     if (signed.digestHex !== callerPassportDigest(signed)) return false;
+    const issuedMs = Date.parse(signed.issuedAt);
     const expMs = Date.parse(signed.expiresAt);
     const nowMs = opts.nowMs ?? Date.now();
-    if (Number.isNaN(expMs) || nowMs > expMs + skew) return false;
+    if (Number.isNaN(issuedMs) || Number.isNaN(expMs) || expMs <= issuedMs || nowMs > expMs + skew) return false;
     const pub = bs58.decode(signed.issuerPubkey);
     const sig = bs58.decode(signed.signatureBase58);
     if (pub.length !== 32 || sig.length !== 64) return false;
-    if (opts.expectedIssuerPubkey && signed.issuerPubkey !== opts.expectedIssuerPubkey) return false;
+    if (!matchesExpectedIssuer(signed.issuerPubkey, opts)) return false;
     const msg = new TextEncoder().encode(
       JSON.stringify({
         scheme: SIGNATURE_SCHEME,

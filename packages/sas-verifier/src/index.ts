@@ -3,10 +3,10 @@
  *
  * Verifies in <1ms offline (zero RPC calls, zero proprietary backend secrets):
  * 1. `stamped-call-v1` Stamped Conviction Call & Card Proofs + Deterministic Binary Card Genome (Solana Tx v1)
- * 2. `stamped-sas-v1` Solana token safety attestations (with TTL expiry enforcement)
+ * 2. `stamped-sas-v1` Solana token safety attestations (with mandatory TTL expiry & key-ID binding)
  * 3. `stamped-tier-v1` Zero-Dox holder tier receipts (Shrimp / Dolphin / Shark / Whale)
  * 4. `stamped-sgt-v1` Solana Mobile Seeker Genesis Token Hardware-Human badges
- * 5. `guardSolanaBlinkUrl` Solana Actions / Blink URL pre-execution safety gate
+ * 5. `guardSolanaBlinkUrl` Fail-closed Solana Actions / Blink URL pre-execution safety gate
  */
 import { createHash, createHmac } from 'node:crypto';
 import nacl from 'tweetnacl';
@@ -18,6 +18,8 @@ export const SGT_SCHEMA = 'stamped-sgt-v1' as const;
 export const CALL_STAMP_SCHEMA = 'stamped-call-v1' as const;
 export const SIGNATURE_SCHEME = 'ed25519-v1' as const;
 export const CARD_GENOME_VERSION = 1 as const;
+export const OFFICIAL_STAMPEDFI_ISSUER_PUBKEY = 'C9bgkGvbz5MW9DJNZ4JFiPaexCmQJoeBrVwjneCF5avc' as const;
+export const OFFICIAL_STAMPEDFI_ISSUER_KID = 'sf-ed25519-2026-q4' as const;
 export const SEEKER_SGT_GROUP_ADDRESS = 'GT22s89nU4iWFkNXj1Bw6uYhJJWDRPpShHt4Bk8f99Te' as const;
 export const SOLANA_ATTESTATION_SERVICE_PROGRAM_ID = '22zoJMtdu4tQc2PzL74ZUT7FrwgB1Udec8DdW4yw4BdG' as const;
 
@@ -27,13 +29,15 @@ export type HolderTier = 'Shrimp' | 'Dolphin' | 'Shark' | 'Whale';
 export type StampKind = 'buy_call' | 'position' | 'closed_pnl' | 'spotlight' | 'gift';
 
 export interface VerifyOptions {
-  /** Expected Base58 Ed25519 public key of the StampedFi issuer. */
+  /** Expected Base58 Ed25519 public key of the StampedFi issuer. Defaults to OFFICIAL_STAMPEDFI_ISSUER_PUBKEY unless allowCustomIssuer is true. */
   expectedIssuerPubkey?: string;
+  /** Explicitly opt out of pinning OFFICIAL_STAMPEDFI_ISSUER_PUBKEY (e.g. unit tests with ephemeral keypairs). Defaults to false. */
+  allowCustomIssuer?: boolean;
   /** Override current wall-clock time in ms (useful for deterministic tests). Defaults to Date.now(). */
   nowMs?: number;
   /** Allowed clock skew in ms when checking issuedAt / expiresAt. Defaults to 30_000 (30s). */
   clockSkewMs?: number;
-  /** Reject attestations older than this many ms when `expiresAt` is absent. */
+  /** Reject attestations older than this many ms in addition to `expiresAt`. */
   maxAgeMs?: number;
   /** Reject unsigned payloads even if SHA-256 digest matches. Defaults to true. */
   requireSignature?: boolean;
@@ -51,13 +55,13 @@ export interface SafetyAttestation {
   warnCount: number;
   summary: string;
   attestedAt: string;
-  /** Optional ISO expiry timestamp; enforced automatically when present. */
-  expiresAt?: string;
+  /** Mandatory ISO expiry timestamp; enforced automatically against `nowMs`. */
+  expiresAt: string;
   digestHex: string;
 }
 
 export interface SignedSafetyAttestation extends SafetyAttestation {
-  kid?: string;
+  kid: string;
   issuerPubkey: string;
   signatureBase58: string;
   signatureScheme: typeof SIGNATURE_SCHEME;
@@ -77,7 +81,7 @@ export interface TierReceipt {
 }
 
 export interface SignedTierReceipt extends TierReceipt {
-  kid?: string;
+  kid: string;
   issuerPubkey: string;
   signatureBase58: string;
   signatureScheme: typeof SIGNATURE_SCHEME;
@@ -95,7 +99,7 @@ export interface SgtReceipt {
 }
 
 export interface SignedSgtReceipt extends SgtReceipt {
-  kid?: string;
+  kid: string;
   issuerPubkey: string;
   signatureBase58: string;
   signatureScheme: typeof SIGNATURE_SCHEME;
@@ -155,7 +159,7 @@ const TIER_SPECS: Record<HolderTier, { minUsd: number; label: string; code: numb
   Whale: { minUsd: 10_000, label: 'Whale ($10K+)', code: 4 },
 };
 const CODE_TO_TIER: Record<number, HolderTier> = { 1: 'Shrimp', 2: 'Dolphin', 3: 'Shark', 4: 'Whale' };
-const KIND_TO_CODE: Record<StampKind, number> = { buy_call: 0, position: 1, closed_pnl: 2, spotlight: 3, gift: 4 };
+const KIND_TO_CODE: Record<StampKind, number> = { buy_call: 0, position: 1, closed_pnl: 3 - 1, spotlight: 3, gift: 4 };
 const CODE_TO_KIND: Record<number, StampKind> = { 0: 'buy_call', 1: 'position', 2: 'closed_pnl', 3: 'spotlight', 4: 'gift' };
 
 const MINT_REGEX = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -170,9 +174,23 @@ const DEFAULT_CLOCK_SKEW_MS = 30_000;
 export const tradeAllowedFor = (level: SafetyLevel): boolean => level === 'ok' || level === 'caution' || level === 'risky';
 export const quickBuyAllowedFor = (level: SafetyLevel): boolean => level === 'ok' || level === 'caution';
 
-function normalizeOpts(arg?: string | VerifyOptions): VerifyOptions {
+export function normalizeVerifyOptions(arg?: string | VerifyOptions): VerifyOptions {
   if (typeof arg === 'string') return { expectedIssuerPubkey: arg };
   return arg ?? {};
+}
+
+export function matchesExpectedIssuer(issuerPubkey: string, opts: VerifyOptions): boolean {
+  if (opts.expectedIssuerPubkey !== undefined) {
+    return typeof opts.expectedIssuerPubkey === 'string' && opts.expectedIssuerPubkey.length > 0 && issuerPubkey === opts.expectedIssuerPubkey;
+  }
+  if (opts.allowCustomIssuer === true) {
+    return true;
+  }
+  return issuerPubkey === OFFICIAL_STAMPEDFI_ISSUER_PUBKEY;
+}
+
+function isValidKid(kid: unknown): kid is string {
+  return typeof kid === 'string' && kid.length > 0 && kid.length <= 64;
 }
 
 function decodeExact(b58: unknown, expectedLength: number): Uint8Array | null {
@@ -185,11 +203,10 @@ function decodeExact(b58: unknown, expectedLength: number): Uint8Array | null {
   }
 }
 
-function isNotExpired(expiresAtIso: string | undefined, nowMs: number | undefined, clockSkewMs: number): boolean {
-  if (!expiresAtIso) return true;
+function isNotExpired(expiresAtIso: string, nowMs: number, clockSkewMs: number): boolean {
+  if (!expiresAtIso || typeof expiresAtIso !== 'string') return false;
   const exp = Date.parse(expiresAtIso);
   if (Number.isNaN(exp)) return false;
-  if (nowMs === undefined) return true;
   return nowMs <= exp + clockSkewMs;
 }
 
@@ -205,25 +222,20 @@ export function attestationDigest(core: {
   level: SafetyLevel;
   coverageBps: number;
   flagIds: readonly string[];
-  expiresAt?: string;
+  expiresAt: string;
 }): string {
+  if (typeof core.expiresAt !== 'string' || Number.isNaN(Date.parse(core.expiresAt))) {
+    throw new Error('missing_or_invalid_expires_at');
+  }
   const schema = core.schema && ALLOWED_SAS_SCHEMAS.includes(core.schema) ? core.schema : SAS_SCHEMA;
-  const canonical = core.expiresAt
-    ? JSON.stringify({
-        schema,
-        mint: core.mint,
-        level: core.level,
-        coverageBps: core.coverageBps,
-        flagIds: core.flagIds,
-        expiresAt: core.expiresAt,
-      })
-    : JSON.stringify({
-        schema,
-        mint: core.mint,
-        level: core.level,
-        coverageBps: core.coverageBps,
-        flagIds: core.flagIds,
-      });
+  const canonical = JSON.stringify({
+    schema,
+    mint: core.mint,
+    level: core.level,
+    coverageBps: core.coverageBps,
+    flagIds: core.flagIds,
+    expiresAt: core.expiresAt,
+  });
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
@@ -236,54 +248,44 @@ export function verifySafetyAttestationDigest(att: SafetyAttestation): boolean {
   for (let i = 1; i < att.flagIds.length; i++) {
     if (att.flagIds[i] <= att.flagIds[i - 1]) return false;
   }
-  if (Number.isNaN(Date.parse(att.attestedAt))) return false;
-  if (att.expiresAt !== undefined) {
-    if (Number.isNaN(Date.parse(att.expiresAt)) || Date.parse(att.expiresAt) <= Date.parse(att.attestedAt)) return false;
-  }
+  if (typeof att.attestedAt !== 'string' || Number.isNaN(Date.parse(att.attestedAt))) return false;
+  if (typeof att.expiresAt !== 'string' || Number.isNaN(Date.parse(att.expiresAt))) return false;
+  if (Date.parse(att.expiresAt) <= Date.parse(att.attestedAt)) return false;
   if (typeof att.digestHex !== 'string' || !HEX64_REGEX.test(att.digestHex)) return false;
   if (att.tradeAllowed !== tradeAllowedFor(att.level) || att.quickBuyAllowed !== quickBuyAllowedFor(att.level)) return false;
   return att.digestHex === attestationDigest(att);
 }
 
-export function attestationSigningMessage(att: SafetyAttestation): Uint8Array {
-  const payload = att.expiresAt
-    ? {
-        scheme: SIGNATURE_SCHEME,
-        schema: att.schema,
-        mint: att.mint,
-        level: att.level,
-        tradeAllowed: att.tradeAllowed,
-        quickBuyAllowed: att.quickBuyAllowed,
-        coverageBps: att.coverageBps,
-        flagIds: att.flagIds,
-        dangerCount: att.dangerCount,
-        warnCount: att.warnCount,
-        summary: att.summary,
-        attestedAt: att.attestedAt,
-        expiresAt: att.expiresAt,
-        digestHex: att.digestHex,
-      }
-    : {
-        scheme: SIGNATURE_SCHEME,
-        schema: att.schema,
-        mint: att.mint,
-        level: att.level,
-        tradeAllowed: att.tradeAllowed,
-        quickBuyAllowed: att.quickBuyAllowed,
-        coverageBps: att.coverageBps,
-        flagIds: att.flagIds,
-        dangerCount: att.dangerCount,
-        warnCount: att.warnCount,
-        summary: att.summary,
-        attestedAt: att.attestedAt,
-        digestHex: att.digestHex,
-      };
-  return new TextEncoder().encode(JSON.stringify(payload));
+export function attestationSigningMessage(att: SafetyAttestation, kid: string = OFFICIAL_STAMPEDFI_ISSUER_KID): Uint8Array {
+  return new TextEncoder().encode(
+    JSON.stringify({
+      scheme: SIGNATURE_SCHEME,
+      kid,
+      schema: att.schema,
+      mint: att.mint,
+      level: att.level,
+      tradeAllowed: att.tradeAllowed,
+      quickBuyAllowed: att.quickBuyAllowed,
+      coverageBps: att.coverageBps,
+      flagIds: att.flagIds,
+      dangerCount: att.dangerCount,
+      warnCount: att.warnCount,
+      summary: att.summary,
+      attestedAt: att.attestedAt,
+      expiresAt: att.expiresAt,
+      digestHex: att.digestHex,
+    })
+  );
 }
 
-export function signSafetyAttestation(att: SafetyAttestation, secretSeedHex: string, kid?: string): SignedSafetyAttestation {
+export function signSafetyAttestation(
+  att: SafetyAttestation,
+  secretSeedHex: string,
+  kid: string = OFFICIAL_STAMPEDFI_ISSUER_KID
+): SignedSafetyAttestation {
   if (!verifySafetyAttestationDigest(att)) throw new Error('invalid_attestation');
   if (!SEED_HEX_REGEX.test(secretSeedHex)) throw new Error('bad_secret_seed');
+  if (!isValidKid(kid)) throw new Error('bad_kid');
   const seed = Uint8Array.from(Buffer.from(secretSeedHex, 'hex'));
   const kp = nacl.sign.keyPair.fromSeed(seed);
   try {
@@ -299,13 +301,13 @@ export function signSafetyAttestation(att: SafetyAttestation, secretSeedHex: str
       warnCount: att.warnCount,
       summary: att.summary,
       attestedAt: att.attestedAt,
-      ...(att.expiresAt ? { expiresAt: att.expiresAt } : {}),
+      expiresAt: att.expiresAt,
       digestHex: att.digestHex,
     };
-    const sig = nacl.sign.detached(attestationSigningMessage(clean), kp.secretKey);
+    const sig = nacl.sign.detached(attestationSigningMessage(clean, kid), kp.secretKey);
     return {
       ...clean,
-      ...(kid ? { kid } : {}),
+      kid,
       issuerPubkey: bs58.encode(kp.publicKey),
       signatureBase58: bs58.encode(sig),
       signatureScheme: SIGNATURE_SCHEME,
@@ -321,20 +323,20 @@ export function verifySignedSafetyAttestation(
   expectedIssuerOrOpts?: string | VerifyOptions
 ): boolean {
   try {
-    const opts = normalizeOpts(expectedIssuerOrOpts);
+    const opts = normalizeVerifyOptions(expectedIssuerOrOpts);
     const skew = opts.clockSkewMs ?? DEFAULT_CLOCK_SKEW_MS;
     if (!signed || typeof signed !== 'object' || !verifySafetyAttestationDigest(signed)) return false;
-    if (signed.signatureScheme !== SIGNATURE_SCHEME) return false;
+    if (signed.signatureScheme !== SIGNATURE_SCHEME || !isValidKid(signed.kid)) return false;
     const pub = decodeExact(signed.issuerPubkey, nacl.sign.publicKeyLength);
     const sig = decodeExact(signed.signatureBase58, nacl.sign.signatureLength);
     if (!pub || !sig) return false;
-    if (opts.expectedIssuerPubkey !== undefined && signed.issuerPubkey !== opts.expectedIssuerPubkey) return false;
-    if (signed.expiresAt && !isNotExpired(signed.expiresAt, opts.nowMs ?? Date.now(), skew)) return false;
-    if (opts.maxAgeMs !== undefined) {
-      const now = opts.nowMs ?? Date.now();
-      if (now - Date.parse(signed.attestedAt) > opts.maxAgeMs + skew) return false;
+    if (!matchesExpectedIssuer(signed.issuerPubkey, opts)) return false;
+    const now = opts.nowMs ?? Date.now();
+    if (!isNotExpired(signed.expiresAt, now, skew)) return false;
+    if (opts.maxAgeMs !== undefined && now - Date.parse(signed.attestedAt) > opts.maxAgeMs + skew) {
+      return false;
     }
-    return nacl.sign.detached.verify(attestationSigningMessage(signed), sig, pub);
+    return nacl.sign.detached.verify(attestationSigningMessage(signed, signed.kid), sig, pub);
   } catch {
     return false;
   }
@@ -423,9 +425,10 @@ export function callStampSigningMessage(stamp: CallStampPayload, kid: string): U
 export function signCallStamp(
   core: Omit<CallStampPayload, 'digestHex'>,
   secretSeedHex: string,
-  kid = 'sf-ed25519-v1'
+  kid: string = OFFICIAL_STAMPEDFI_ISSUER_KID
 ): SignedCallStamp {
   if (!SEED_HEX_REGEX.test(secretSeedHex)) throw new Error('bad_secret_seed');
+  if (!isValidKid(kid)) throw new Error('bad_kid');
   const normalizedCore = { ...core, txSignature: core.txSignature ?? null };
   const digestHex = callStampDigest(normalizedCore);
   const full: CallStampPayload = { ...normalizedCore, digestHex };
@@ -452,13 +455,13 @@ export function verifySignedCallStamp(
   expectedIssuerOrOpts?: string | VerifyOptions
 ): boolean {
   try {
-    const opts = normalizeOpts(expectedIssuerOrOpts);
+    const opts = normalizeVerifyOptions(expectedIssuerOrOpts);
     if (!signed || typeof signed !== 'object' || !verifyCallStampDigest(signed)) return false;
-    if (signed.signatureScheme !== SIGNATURE_SCHEME || typeof signed.kid !== 'string' || !signed.kid) return false;
+    if (signed.signatureScheme !== SIGNATURE_SCHEME || !isValidKid(signed.kid)) return false;
     const pub = decodeExact(signed.issuerPubkey, nacl.sign.publicKeyLength);
     const sig = decodeExact(signed.signatureBase58, nacl.sign.signatureLength);
     if (!pub || !sig) return false;
-    if (opts.expectedIssuerPubkey !== undefined && signed.issuerPubkey !== opts.expectedIssuerPubkey) return false;
+    if (!matchesExpectedIssuer(signed.issuerPubkey, opts)) return false;
     return nacl.sign.detached.verify(callStampSigningMessage(signed, signed.kid), sig, pub);
   } catch {
     return false;
@@ -473,12 +476,31 @@ export interface PixelDnaTagSource {
 }
 
 /**
+ * Computes the keyed 48-bit (12 hex chars) HMAC-SHA256 Pixel-DNA tag over
+ * `"stp1-pixel-dna-v1|<stampId>|<digestHex>|<signatureBase58>"` (byte-for-byte
+ * identical to StampedFi server watermark binding).
+ */
+export function computeKeyedPixelDnaHmac(
+  signed: PixelDnaTagSource,
+  hmacKey: Uint8Array | string
+): string {
+  const keyBytes = typeof hmacKey === 'string' ? Buffer.from(hmacKey, 'utf8') : hmacKey;
+  if (keyBytes.byteLength === 0) throw new Error('empty_pixel_dna_hmac_key');
+  if (!signed.stampId || !STAMP_ID_REGEX.test(signed.stampId)) {
+    throw new Error('missing_stamp_id_for_keyed_pixel_dna');
+  }
+  return createHmac('sha256', keyBytes)
+    .update(`stp1-pixel-dna-v1|${signed.stampId}|${signed.digestHex}|${signed.signatureBase58}`, 'utf8')
+    .digest('hex')
+    .slice(0, 12); // 48 bits = 6 bytes = 12 hex chars
+}
+
+/**
  * Computes the 48-bit (12 hex chars) Pixel-DNA signature tag binding an exported card's
  * invisible watermark directly to the signed `stamped-call-v1` envelope:
  *
  * - **Keyed Server Mode (`hmacKey` provided):** Computes HMAC-SHA256 using `hmacKey` over
- *   `"stp1-pixel-dna-v1|<postId>|<digestHex>|<signatureBase58>"` (matching
- *   `stampedfi-v2/lib/server/stampProtocol.ts` server watermark binding).
+ *   `"stp1-pixel-dna-v1|<stampId>|<digestHex>|<signatureBase58>"`.
  * - **Public Offline Mode (`hmacKey` omitted):** Computes deterministic SHA-256 fallback over
  *   `"stp1-pixel-dna|<stampId>|<digestHex>|<signatureBase58>"` for zero-secret public verification.
  */
@@ -487,15 +509,11 @@ export function computePixelDnaTagHex(
   hmacKey?: Uint8Array | string
 ): string {
   if (hmacKey !== undefined) {
-    const keyBytes = typeof hmacKey === 'string' ? Buffer.from(hmacKey, 'utf8') : hmacKey;
-    if (keyBytes.byteLength === 0) throw new Error('empty_pixel_dna_hmac_key');
-    if (!signed.postId) throw new Error('missing_post_id_for_keyed_pixel_dna');
-    return createHmac('sha256', keyBytes)
-      .update(`stp1-pixel-dna-v1|${signed.postId}|${signed.digestHex}|${signed.signatureBase58}`, 'utf8')
-      .digest('hex')
-      .slice(0, 12); // 48 bits = 6 bytes = 12 hex chars
+    return computeKeyedPixelDnaHmac(signed, hmacKey);
   }
-  if (!signed.stampId) throw new Error('missing_stamp_id_for_public_pixel_dna');
+  if (!signed.stampId || !STAMP_ID_REGEX.test(signed.stampId)) {
+    throw new Error('missing_stamp_id_for_public_pixel_dna');
+  }
   return createHash('sha256')
     .update(`stp1-pixel-dna|${signed.stampId}|${signed.digestHex}|${signed.signatureBase58}`, 'utf8')
     .digest('hex')
@@ -641,12 +659,32 @@ export function verifyTierReceiptDigest(r: TierReceipt): boolean {
   return r.digestHex === tierReceiptDigest(r);
 }
 
+export function tierReceiptSigningMessage(receipt: TierReceipt, kid: string): Uint8Array {
+  return new TextEncoder().encode(
+    JSON.stringify({
+      scheme: SIGNATURE_SCHEME,
+      kid,
+      schema: receipt.schema,
+      mint: receipt.mint,
+      tier: receipt.tier,
+      tierLabel: receipt.tierLabel,
+      minPositionUsd: receipt.minPositionUsd,
+      seekerHumanVerified: receipt.seekerHumanVerified,
+      commitmentHex: receipt.commitmentHex,
+      issuedAt: receipt.issuedAt,
+      expiresAt: receipt.expiresAt,
+      digestHex: receipt.digestHex,
+    })
+  );
+}
+
 export function signTierReceipt(
   input: { mint: string; tier: HolderTier; seekerHumanVerified: boolean; commitmentHex: string; issuedAt: string; expiresAt: string },
   secretSeedHex: string,
-  kid?: string
+  kid: string = OFFICIAL_STAMPEDFI_ISSUER_KID
 ): SignedTierReceipt {
   if (!SEED_HEX_REGEX.test(secretSeedHex)) throw new Error('bad_secret_seed');
+  if (!isValidKid(kid)) throw new Error('bad_kid');
   const spec = TIER_SPECS[input.tier];
   const core: Omit<TierReceipt, 'digestHex'> = {
     schema: TIER_SCHEMA,
@@ -664,25 +702,10 @@ export function signTierReceipt(
   const seed = Uint8Array.from(Buffer.from(secretSeedHex, 'hex'));
   const kp = nacl.sign.keyPair.fromSeed(seed);
   try {
-    const msg = new TextEncoder().encode(
-      JSON.stringify({
-        scheme: SIGNATURE_SCHEME,
-        schema: receipt.schema,
-        mint: receipt.mint,
-        tier: receipt.tier,
-        tierLabel: receipt.tierLabel,
-        minPositionUsd: receipt.minPositionUsd,
-        seekerHumanVerified: receipt.seekerHumanVerified,
-        commitmentHex: receipt.commitmentHex,
-        issuedAt: receipt.issuedAt,
-        expiresAt: receipt.expiresAt,
-        digestHex: receipt.digestHex,
-      })
-    );
-    const sig = nacl.sign.detached(msg, kp.secretKey);
+    const sig = nacl.sign.detached(tierReceiptSigningMessage(receipt, kid), kp.secretKey);
     return {
       ...receipt,
-      ...(kid ? { kid } : {}),
+      kid,
       issuerPubkey: bs58.encode(kp.publicKey),
       signatureBase58: bs58.encode(sig),
       signatureScheme: SIGNATURE_SCHEME,
@@ -698,31 +721,16 @@ export function verifySignedTierReceipt(
   expectedIssuerOrOpts?: string | VerifyOptions
 ): boolean {
   try {
-    const opts = normalizeOpts(expectedIssuerOrOpts);
+    const opts = normalizeVerifyOptions(expectedIssuerOrOpts);
     const skew = opts.clockSkewMs ?? DEFAULT_CLOCK_SKEW_MS;
     if (!signed || typeof signed !== 'object' || !verifyTierReceiptDigest(signed)) return false;
-    if (signed.signatureScheme !== SIGNATURE_SCHEME) return false;
+    if (signed.signatureScheme !== SIGNATURE_SCHEME || !isValidKid(signed.kid)) return false;
     const pub = decodeExact(signed.issuerPubkey, nacl.sign.publicKeyLength);
     const sig = decodeExact(signed.signatureBase58, nacl.sign.signatureLength);
     if (!pub || !sig) return false;
-    if (opts.expectedIssuerPubkey !== undefined && signed.issuerPubkey !== opts.expectedIssuerPubkey) return false;
+    if (!matchesExpectedIssuer(signed.issuerPubkey, opts)) return false;
     if (!isNotExpired(signed.expiresAt, opts.nowMs ?? Date.now(), skew)) return false;
-    const msg = new TextEncoder().encode(
-      JSON.stringify({
-        scheme: SIGNATURE_SCHEME,
-        schema: signed.schema,
-        mint: signed.mint,
-        tier: signed.tier,
-        tierLabel: signed.tierLabel,
-        minPositionUsd: signed.minPositionUsd,
-        seekerHumanVerified: signed.seekerHumanVerified,
-        commitmentHex: signed.commitmentHex,
-        issuedAt: signed.issuedAt,
-        expiresAt: signed.expiresAt,
-        digestHex: signed.digestHex,
-      })
-    );
-    return nacl.sign.detached.verify(msg, sig, pub);
+    return nacl.sign.detached.verify(tierReceiptSigningMessage(signed, signed.kid), sig, pub);
   } catch {
     return false;
   }
@@ -758,12 +766,30 @@ export function verifySgtReceiptDigest(r: SgtReceipt): boolean {
   return r.digestHex === sgtReceiptDigest(r);
 }
 
+export function sgtReceiptSigningMessage(receipt: SgtReceipt, kid: string): Uint8Array {
+  return new TextEncoder().encode(
+    JSON.stringify({
+      scheme: SIGNATURE_SCHEME,
+      kid,
+      schema: receipt.schema,
+      walletCommitmentHex: receipt.walletCommitmentHex,
+      sgtMint: receipt.sgtMint,
+      groupAddress: receipt.groupAddress,
+      skrDomain: receipt.skrDomain,
+      verifiedAt: receipt.verifiedAt,
+      expiresAt: receipt.expiresAt,
+      digestHex: receipt.digestHex,
+    })
+  );
+}
+
 export function signSgtReceipt(
   input: { walletCommitmentHex: string; sgtMint: string; skrDomain: string | null; verifiedAt: string; expiresAt: string },
   secretSeedHex: string,
-  kid?: string
+  kid: string = OFFICIAL_STAMPEDFI_ISSUER_KID
 ): SignedSgtReceipt {
   if (!SEED_HEX_REGEX.test(secretSeedHex)) throw new Error('bad_secret_seed');
+  if (!isValidKid(kid)) throw new Error('bad_kid');
   const core: Omit<SgtReceipt, 'digestHex'> = {
     schema: SGT_SCHEMA,
     walletCommitmentHex: input.walletCommitmentHex,
@@ -778,23 +804,10 @@ export function signSgtReceipt(
   const seed = Uint8Array.from(Buffer.from(secretSeedHex, 'hex'));
   const kp = nacl.sign.keyPair.fromSeed(seed);
   try {
-    const msg = new TextEncoder().encode(
-      JSON.stringify({
-        scheme: SIGNATURE_SCHEME,
-        schema: receipt.schema,
-        walletCommitmentHex: receipt.walletCommitmentHex,
-        sgtMint: receipt.sgtMint,
-        groupAddress: receipt.groupAddress,
-        skrDomain: receipt.skrDomain,
-        verifiedAt: receipt.verifiedAt,
-        expiresAt: receipt.expiresAt,
-        digestHex: receipt.digestHex,
-      })
-    );
-    const sig = nacl.sign.detached(msg, kp.secretKey);
+    const sig = nacl.sign.detached(sgtReceiptSigningMessage(receipt, kid), kp.secretKey);
     return {
       ...receipt,
-      ...(kid ? { kid } : {}),
+      kid,
       issuerPubkey: bs58.encode(kp.publicKey),
       signatureBase58: bs58.encode(sig),
       signatureScheme: SIGNATURE_SCHEME,
@@ -810,35 +823,31 @@ export function verifySignedSgtReceipt(
   expectedIssuerOrOpts?: string | VerifyOptions
 ): boolean {
   try {
-    const opts = normalizeOpts(expectedIssuerOrOpts);
+    const opts = normalizeVerifyOptions(expectedIssuerOrOpts);
     const skew = opts.clockSkewMs ?? DEFAULT_CLOCK_SKEW_MS;
     if (!signed || typeof signed !== 'object' || !verifySgtReceiptDigest(signed)) return false;
-    if (signed.signatureScheme !== SIGNATURE_SCHEME) return false;
+    if (signed.signatureScheme !== SIGNATURE_SCHEME || !isValidKid(signed.kid)) return false;
     const pub = decodeExact(signed.issuerPubkey, nacl.sign.publicKeyLength);
     const sig = decodeExact(signed.signatureBase58, nacl.sign.signatureLength);
     if (!pub || !sig) return false;
-    if (opts.expectedIssuerPubkey !== undefined && signed.issuerPubkey !== opts.expectedIssuerPubkey) return false;
+    if (!matchesExpectedIssuer(signed.issuerPubkey, opts)) return false;
     if (!isNotExpired(signed.expiresAt, opts.nowMs ?? Date.now(), skew)) return false;
-    const msg = new TextEncoder().encode(
-      JSON.stringify({
-        scheme: SIGNATURE_SCHEME,
-        schema: signed.schema,
-        walletCommitmentHex: signed.walletCommitmentHex,
-        sgtMint: signed.sgtMint,
-        groupAddress: signed.groupAddress,
-        skrDomain: signed.skrDomain,
-        verifiedAt: signed.verifiedAt,
-        expiresAt: signed.expiresAt,
-        digestHex: signed.digestHex,
-      })
-    );
-    return nacl.sign.detached.verify(msg, sig, pub);
+    return nacl.sign.detached.verify(sgtReceiptSigningMessage(signed, signed.kid), sig, pub);
   } catch {
     return false;
   }
 }
 
 // ---- Solana Actions / Blink Pre-Execution Guard ----
+
+export interface BlinkGuardOptions extends VerifyOptions {
+  /** Explicitly allow HTTPS Blink/Action URLs when no `stamped-sas-v1` attestation is supplied. Defaults to false (fail closed). */
+  allowUnattestedHttps?: boolean;
+  /** Explicit expected target mint when the Action URL does not embed the mint in its path or `?mint=` query param. */
+  mint?: string;
+  /** Alias for `mint`. */
+  targetMint?: string;
+}
 
 export interface BlinkGuardResult {
   allowed: boolean;
@@ -850,10 +859,12 @@ export interface BlinkGuardResult {
 export function guardSolanaBlinkUrl(
   rawBlinkOrActionUrl: string,
   attestation?: SafetyAttestation | SignedSafetyAttestation,
-  expectedIssuerOrOpts?: string | VerifyOptions
+  expectedIssuerOrOpts?: string | BlinkGuardOptions
 ): BlinkGuardResult {
   try {
-    const opts = normalizeOpts(expectedIssuerOrOpts);
+    const opts: BlinkGuardOptions = typeof expectedIssuerOrOpts === 'string'
+      ? { expectedIssuerPubkey: expectedIssuerOrOpts }
+      : expectedIssuerOrOpts ?? {};
     const requireSig = opts.requireSignature ?? true;
     const trimmed = rawBlinkOrActionUrl.trim();
     let target = trimmed;
@@ -873,46 +884,98 @@ export function guardSolanaBlinkUrl(
     }
 
     const mintParam = actionUrl.searchParams.get('mint');
+    if (mintParam !== null && !MINT_REGEX.test(mintParam)) {
+      return {
+        allowed: false,
+        actionHttpsUrl: actionUrl.toString(),
+        extractedMint: null,
+        reason: 'Malformed ?mint= query parameter in Blink action URL.',
+      };
+    }
     const pathMatch = actionUrl.pathname.split('/').find((seg) => MINT_REGEX.test(seg)) ?? null;
-    const extractedMint = mintParam && MINT_REGEX.test(mintParam) ? mintParam : pathMatch;
+    const extractedMint = mintParam ?? pathMatch;
 
-    if (attestation) {
-      const isSigned = 'signatureBase58' in attestation && Boolean(attestation.signatureBase58);
-      if (requireSig && !isSigned) {
+    if (!attestation) {
+      if (opts.allowUnattestedHttps === true) {
         return {
-          allowed: false,
+          allowed: true,
           actionHttpsUrl: actionUrl.toString(),
           extractedMint,
-          reason: 'Unsigned stamped-sas-v1 attestation rejected (Ed25519 signature required).',
+          reason: 'Blink passed HTTPS structural check (unattested explicitly allowed).',
         };
       }
-      const intact = isSigned
-        ? verifySignedSafetyAttestation(attestation as SignedSafetyAttestation, opts)
-        : verifySafetyAttestationDigest(attestation);
-      if (!intact) {
-        return {
-          allowed: false,
-          actionHttpsUrl: actionUrl.toString(),
-          extractedMint,
-          reason: 'Invalid, expired, or tampered stamped-sas-v1 safety attestation.',
-        };
-      }
-      if (extractedMint && attestation.mint !== extractedMint) {
-        return {
-          allowed: false,
-          actionHttpsUrl: actionUrl.toString(),
-          extractedMint,
-          reason: 'Attestation mint does not match Blink target mint.',
-        };
-      }
-      if (!attestation.tradeAllowed) {
-        return {
-          allowed: false,
-          actionHttpsUrl: actionUrl.toString(),
-          extractedMint,
-          reason: `Blocked by StampedFi Safety Firewall (${attestation.level}: ${attestation.flagIds.join(', ') || 'restricted'}).`,
-        };
-      }
+      return {
+        allowed: false,
+        actionHttpsUrl: actionUrl.toString(),
+        extractedMint,
+        reason: 'Missing stamped-sas-v1 safety attestation (fail-closed).',
+      };
+    }
+
+    const isSigned = 'signatureBase58' in attestation && Boolean(attestation.signatureBase58);
+    if (requireSig && !isSigned) {
+      return {
+        allowed: false,
+        actionHttpsUrl: actionUrl.toString(),
+        extractedMint,
+        reason: 'Unsigned stamped-sas-v1 attestation rejected (Ed25519 signature required).',
+      };
+    }
+    const intact = isSigned
+      ? verifySignedSafetyAttestation(attestation as SignedSafetyAttestation, opts)
+      : verifySafetyAttestationDigest(attestation) &&
+        isNotExpired(attestation.expiresAt, opts.nowMs ?? Date.now(), opts.clockSkewMs ?? DEFAULT_CLOCK_SKEW_MS);
+    if (!intact) {
+      return {
+        allowed: false,
+        actionHttpsUrl: actionUrl.toString(),
+        extractedMint,
+        reason: 'Invalid, expired, or tampered stamped-sas-v1 safety attestation.',
+      };
+    }
+
+    const explicitMint = opts.mint ?? opts.targetMint ?? null;
+    if (explicitMint !== null && !MINT_REGEX.test(explicitMint)) {
+      return {
+        allowed: false,
+        actionHttpsUrl: actionUrl.toString(),
+        extractedMint,
+        reason: 'Invalid explicit target mint parameter.',
+      };
+    }
+    if (extractedMint !== null && explicitMint !== null && extractedMint !== explicitMint) {
+      return {
+        allowed: false,
+        actionHttpsUrl: actionUrl.toString(),
+        extractedMint,
+        reason: 'Blink URL mint does not match explicit target mint.',
+      };
+    }
+
+    const resolvedMint = extractedMint ?? explicitMint;
+    if (resolvedMint === null) {
+      return {
+        allowed: false,
+        actionHttpsUrl: actionUrl.toString(),
+        extractedMint: null,
+        reason: 'Unable to bind safety attestation to mintless Blink URL.',
+      };
+    }
+    if (attestation.mint !== resolvedMint) {
+      return {
+        allowed: false,
+        actionHttpsUrl: actionUrl.toString(),
+        extractedMint,
+        reason: 'Attestation mint does not match Blink target mint.',
+      };
+    }
+    if (!attestation.tradeAllowed) {
+      return {
+        allowed: false,
+        actionHttpsUrl: actionUrl.toString(),
+        extractedMint,
+        reason: `Blocked by StampedFi Safety Firewall (${attestation.level}: ${attestation.flagIds.join(', ') || 'restricted'}).`,
+      };
     }
 
     return {
