@@ -22,7 +22,6 @@
   "homepage": "https://stampedfi.com",
   "dependencies": {
     "bs58": "^6.0.0",
-    "tweetnacl": "^1.0.3",
-    "zod": "^4.6.7"
+    "tweetnacl": "^1.0.3"
   }
 }

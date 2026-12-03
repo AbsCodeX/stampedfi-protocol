@@ -11,10 +11,32 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
-      - run: npm ci
-      - run: npm run build
-      - run: npm test
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Solana SBF toolchain (optional)
+        run: |
+          if ! command -v cargo-build-sbf >/dev/null 2>&1; then
+            sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)" || true
+            echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Build & test TypeScript SDKs and MCP server
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Build SBF programs (when Solana toolchain present) & run Rust tests
+        run: |
+          if command -v cargo-build-sbf >/dev/null 2>&1; then
+            cargo build-sbf
+          fi
+          cargo test --workspace
