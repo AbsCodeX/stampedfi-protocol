@@ -1,0 +1,12 @@
+---
+description: Keep StampedFi protocol docs aligned with code and the cross-repo baseline
+alwaysApply: true
+---
+
+# Documentation sync
+
+Whenever you implement, change, or remove a feature or program, update the affected docs in the same change, including the status and evidence in [`stampedfi/docs/ABOUT_MISSION_ROADMAP.md`](https://github.com/AbsCodeX/stampedfi/blob/main/docs/ABOUT_MISSION_ROADMAP.md). Never mark anything Released, deployed, or live; only Abs decides that.
+
+Also update this repo’s `README.md` and `docs/STATUS.md` when MCP tools, programs, or web API dependencies change.
+
+Do not put secrets, keys, env values, or program IDs in Markdown.

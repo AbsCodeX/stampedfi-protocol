@@ -3,42 +3,61 @@
 [![CI](https://github.com/AbsCodeX/stampedfi-protocol/actions/workflows/ci.yml/badge.svg)](https://github.com/AbsCodeX/stampedfi-protocol/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1D9E5E.svg)](./LICENSE)
 
-| Executive Field | Verified Specification |
-| :--- | :--- |
-| **Issuer & Maintainer** | **STAMPED Labs, Inc.** (`@stampedfi` · `founders@stampedfi.com`) |
-| **Canonical Issuer Pubkey** | `C9bgkGvbz5MW9DJNZ4JFiPaexCmQJoeBrVwjneCF5avc` (`kid = "sf-ed25519-2026-q4"`) |
-| **Solana Programs (Pinocchio)** | `stamped_protocol`: `4F8FPYNNJNntb4RtfNxXm24X8Ypi3aHhiQKxnQfgAns8` · `stamped_gifts`: `8KNdq3FuYpdjkbsNvHaumkH1qTLFRsj3HHrYF9Zrqh1j` |
-| **Open-Source Packages** | `@stampedfi/sas-verifier` (`0.1.0`) · `@stampedfi/pixel-dna` (`0.1.0`) · `@stampedfi/mcp` (`0.2.0`) |
-| **Supported Schemas** | `stamped-call-v1` · `stamped-sas-v1` · `stamped-tier-v1` · `stamped-sgt-v1` · `stamped-passport-v1` · `x402-v1` |
-| **Stack** | Pinocchio `0.8` · `@solana/kit` `^8.5.0` · `@modelcontextprotocol/sdk` `^1.32.2` · `tweetnacl` Ed25519 (`<1ms` offline) |
+MIT open-source programs and libraries for StampedFi proof, safety attestations, and agent tooling.
 
-**Quick Navigation:**
-[1. Architecture Flow](#sec-1) · [2. On-Chain Programs & SDK Matrix](#sec-2) · [3. MCP Agent Tools](#sec-3) · [4. Build & Test Commands](#sec-4)
+**Product baseline (status tags and evidence):** [`stampedfi/docs/ABOUT_MISSION_ROADMAP.md`](https://github.com/AbsCodeX/stampedfi/blob/main/docs/ABOUT_MISSION_ROADMAP.md) in the main web repo. Update that file when you change shipped behavior anywhere in the monorepo.
+
+| Field | Value |
+| :--- | :--- |
+| **Maintainer** | **StampedFi** (`@stampedfi` · `founders@stampedfi.com`) |
+| **On-chain programs** | `stamped_protocol` (STP-1 conviction registry) · `stamped_gifts` (per-gift SPL escrow) |
+| **Packages** | `@stampedfi/sas-verifier` · `@stampedfi/pixel-dna` · `@stampedfi/mcp` |
+| **Schemas** | `stamped-call-v1` · `stamped-sas-v1` · `stamped-tier-v1` · `stamped-sgt-v1` · `stamped-passport-v1` · `x402-v1` |
+| **Stack** | Pinocchio · `@solana/kit` · `@modelcontextprotocol/sdk` · Ed25519 offline verification |
+
+Program IDs, issuer keys, and deployment targets live in source and operator config—not in these docs.
+
+**Quick navigation:** [Status](#status) · [Architecture](#architecture) · [Programs & packages](#programs--packages) · [MCP tools](#mcp-tools) · [Build & test](#build--test)
 
 ---
 
-<a id="sec-1"></a>
+## Status
 
-## 1. Architecture Flow
+Tags match the baseline doc: **Implemented** = on `main` here; **Building** = partial or not wired end-to-end; **Verified** = exercised by this repo’s tests.
+
+| Area | Status | Notes |
+| :--- | :--- | :--- |
+| `stamped_protocol` + `stamped_gifts` (source) | **Implemented** | Pinocchio programs, LiteSVM tests under `programs/*/tests`. Whether binaries are deployed on a cluster is an operator decision—not documented here. |
+| `@stampedfi/sas-verifier`, `@stampedfi/pixel-dna`, `@stampedfi/mcp` | **Implemented** | TypeScript SDKs; Vitest suite in `tests/protocol.test.ts`. |
+| **On-chain proof of calls (end-to-end)** | **Building** | Program and codecs exist in this repo. Production stamps today are off-chain Ed25519 records of an on-chain buy; the web helper that would write stamps via `stamped_protocol` is not wired (see baseline §3A / §5). |
+| **MCP → web `/api/market/icm`** | **Building** | `@stampedfi/mcp` calls that route, but the trading web app has **no** `api/market/icm` handler on current `main`—so `stamped_get_icm_assets` fails against production until the web route ships. |
+| Other MCP tools (safety, stamp verify, caller passport, x402 feed) | **Implemented** (client) | Depend on corresponding `stampedfi.com` API routes documented in the web repo. |
+
+More detail: [`docs/STATUS.md`](./docs/STATUS.md).
+
+---
+
+## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Agents["AI Agents & Wallets"]
+    subgraph Agents["AI agents & wallets"]
         IDE["Claude / Cursor / Antigravity"]
         BOT["ElizaOS / SendAI / Seeker"]
     end
 
-    subgraph OSS["MIT Open-Source Edge (stampedfi-protocol)"]
-        MCP["@stampedfi/mcp v0.2.0"]
-        SDK["@stampedfi/sas-verifier (<1ms Ed25519)"]
-        DNA["@stampedfi/pixel-dna (128-bit Seal)"]
-        SVM["Pinocchio Programs (STP-1 & Gift Escrow)"]
+    subgraph OSS["This repo (MIT)"]
+        MCP["@stampedfi/mcp"]
+        SDK["@stampedfi/sas-verifier"]
+        DNA["@stampedfi/pixel-dna"]
+        SVM["stamped_protocol · stamped_gifts"]
     end
 
-    subgraph Core["STAMPED Labs Edge (stampedfi.com)"]
+    subgraph Web["StampedFi web APIs (stampedfi repo)"]
         ATTEST["/api/safety/attest/{mint}"]
         VERIFY["/api/verify/stamp/{id}"]
-        ICM["/api/market/icm"]
+        CALLER["/api/verify/caller/{handle}"]
+        ICM["/api/market/icm — Building on web main"]
         X402["/api/agent/x402/seeker-feed"]
     end
 
@@ -46,51 +65,49 @@ flowchart LR
     MCP --> SDK
     SDK --> DNA
     SDK --> SVM
-    MCP --> Core
+    MCP --> Web
 ```
 
----
-
-<a id="sec-2"></a>
-
-## 2. On-Chain Programs & SDK Matrix
-
-| Surface | Version / Address | Core Exports / Instructions | Primary Use Case |
-| :--- | :---: | :--- | :--- |
-| **`stamped_protocol`** | `4F8FPYNNJNntb4RtfNxXm24X8Ypi3aHhiQKxnQfgAns8` | `InitializeRegistry`, `MintAtomicStamp`, `AnchorMerkleBatch`, `UpdateHolderStatus`, `UpdateRegistry` | Solana Tx v1 atomic conviction stamping, `CardGenomeV1` PDAs, Merkle batching, and monotonic holder status |
-| **`stamped_gifts`** | `8KNdq3FuYpdjkbsNvHaumkH1qTLFRsj3HHrYF9Zrqh1j` | `InitGift`, `ClaimGift`, `ReleaseForCancel`, `ExpireClawback` | 1-to-1 per-gift SPL / Token-2022 escrow PDAs with dust-proof sweeps, fee harvesting, and post-TTL clawback |
-| **`@stampedfi/sas-verifier`** | `0.1.0` | `verifySignedSafetyAttestation`, `verifySignedCallStamp`, `verifySignedTierReceipt`, `verifySignedSgtReceipt`, `verifySignedCallerPassport`, `guardSolanaBlinkUrl` | Offline `<1ms` Ed25519 + SHA-256 verification (pinned to `OFFICIAL_STAMPEDFI_ISSUER_PUBKEY` by default) + Solana L1 codecs |
-| **`@stampedfi/pixel-dna`** | `0.1.0` | `embedPixelDna`, `extractPixelDna`, `computeDHashHex`, `hammingDistanceHex` | Compression-survivable 128-bit Haar luminance card watermark + 64-bit perceptual tamper detection |
-| **`@stampedfi/mcp`** | `0.2.0` | `createStampedMcpServer`, `createStampedMcpTools`, `computeStampShieldAuto2x` | `stdio` MCP server equipping AI agents to screen tokens, verify stamps/passports, and compute Stamp Shield plans |
+Offline verification does not require the web edge. Tools that `fetch` stampedfi.com need those routes to exist and respond.
 
 ---
 
-<a id="sec-3"></a>
+## Programs & packages
 
-## 3. MCP Agent Tools
-
-| Tool Name | Input Parameters | Verified Output |
+| Surface | Core exports / instructions | Primary use |
 | :--- | :--- | :--- |
-| `stamped_verify_token_safety` | `mint` (Base58) | Cryptographically verified `stamped-sas-v1` verdict (`ok`, `caution`, `risky`, `blocked`) + risk flags |
-| `stamped_verify_call_stamp` | `stampId` (8-char Base62 or UUID) | Offline Ed25519 verification of `stamped-call-v1` conviction card proof + live Zero-Dox holder status |
-| `stamped_get_caller_passport` | `handle` | Offline-verified `StampScore` (`0-1000`) & SAS Tokenized Caller Passport (`stamped-passport-v1`) |
-| `stamped_get_icm_assets` | `category` (`all`, `equity`, `prediction`, `yield`, `depin`) | Curated Sunrise `$SPCX`, `xStocks`, Kalshi x DFlow, Lulo USDC, Sanctum `INF`, and Helium `HNT` cards |
-| `stamped_get_verified_theses` | `paymentProofSignature?`, `preview` | `x402-v1` Solana Mainnet USDC (`\$0.01`) settled Seeker & ICM signals |
-| `stamped_verify_holder_tier` | `receiptJson`, `expectedIssuerPubkey?` | Offline Zero-Dox conviction proof (`Shrimp`, `Dolphin`, `Shark`, `Whale`) without wallet exposure |
-| `stamped_compute_stamp_shield` | `entryTokenUnits`, `decimals`, `entryPriceUsd` | Deterministic `bigint` **Stamp Shield (Auto-2x House Money)** exit plan |
+| **`stamped_protocol`** | `InitializeRegistry`, `MintAtomicStamp`, `AnchorMerkleBatch`, `UpdateHolderStatus`, `UpdateRegistry` | Atomic conviction stamping, `CardGenomeV1` PDAs, Merkle batches, holder status oracle |
+| **`stamped_gifts`** | `InitGift`, `ClaimGift`, `ReleaseForCancel`, `ExpireClawback` | Per-gift SPL / Token-2022 escrow with dust-safe sweeps and expiry clawback |
+| **`@stampedfi/sas-verifier`** | `verifySignedSafetyAttestation`, `verifySignedCallStamp`, `verifySignedTierReceipt`, `verifySignedSgtReceipt`, `verifySignedCallerPassport`, `guardSolanaBlinkUrl` | Sub-millisecond offline Ed25519 verification + Solana transaction codecs |
+| **`@stampedfi/pixel-dna`** | `embedPixelDna`, `extractPixelDna`, `computeDHashHex`, `hammingDistanceHex` | Card watermarking and perceptual tamper hints |
+| **`@stampedfi/mcp`** | `createStampedMcpServer`, `createStampedMcpTools`, `computeStampShieldAuto2x` | stdio MCP server for agents |
 
 ---
 
-<a id="sec-4"></a>
+## MCP tools
 
-## 4. Build & Test Commands
+| Tool | Inputs | Behavior | Web dependency |
+| :--- | :--- | :--- | :--- |
+| `stamped_verify_token_safety` | `mint` | Verified `stamped-sas-v1` verdict | `/api/safety/attest/{mint}` |
+| `stamped_verify_call_stamp` | `stampId` | Offline verify `stamped-call-v1` + holder snapshot from API | `/api/verify/stamp/{id}` |
+| `stamped_get_caller_passport` | `handle` | Offline verify `stamped-passport-v1` | `/api/verify/caller/{handle}` |
+| `stamped_get_icm_assets` | `category` | Curated ICM cards (equity, prediction, yield, DePIN) | **`/api/market/icm` — missing on web `main` (Building)** |
+| `stamped_get_verified_theses` | `paymentProofSignature?`, `preview` | `x402-v1` signal feed | `/api/agent/x402/seeker-feed` |
+| `stamped_verify_holder_tier` | `receiptJson` | Offline `stamped-tier-v1` | None (offline) |
+| `stamped_compute_stamp_shield` | entry size, decimals, price | Auto-2x house-money plan | None (local math) |
+
+---
+
+## Build & test
 
 ```bash
-# TypeScript SDKs & MCP Server
+# TypeScript SDKs & MCP server
 npm run build
 npm test
 
-# Rust Pinocchio Programs & LiteSVM Suite
+# Rust Pinocchio programs & LiteSVM suite
 cargo build-sbf
 cargo test
 ```
+
+Agent instructions for this repo: [`AGENTS.md`](./AGENTS.md).
