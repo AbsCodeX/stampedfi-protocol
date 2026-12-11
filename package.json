@@ -2,7 +2,7 @@
   "name": "stampedfi-protocol",
   "version": "0.1.0",
   "private": true,
-  "description": "STAMPED Labs, Inc. open-source MIT public goods: @stampedfi/sas-verifier and @stampedfi/mcp",
+  "description": "StampedFi open-source MIT public goods: @stampedfi/sas-verifier and @stampedfi/mcp",
   "type": "module",
   "workspaces": [
     "packages/*"

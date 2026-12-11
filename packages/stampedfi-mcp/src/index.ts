@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * @stampedfi/mcp — Official MIT Model Context Protocol Server for StampedFi (STAMPED Labs, Inc.)
+ * @stampedfi/mcp — Official MIT Model Context Protocol Server for StampedFi
  *
  * Equips AI coding and trading agents (Claude Desktop, Cursor, Antigravity, ElizaOS, SendAI) with:
  * 1. `stamped_verify_token_safety` — Offline Ed25519 + SHA-256 verification of `stamped-sas-v1` verdicts

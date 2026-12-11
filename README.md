@@ -5,7 +5,7 @@
 
 | Executive Field | Verified Specification |
 | :--- | :--- |
-| **Issuer & Maintainer** | **STAMPED Labs, Inc.** (`@stampedfi` · `founders@stampedfi.com`) |
+| **Maintainer** | **StampedFi** (`@stampedfi` · `founders@stampedfi.com`) |
 | **Canonical Issuer Pubkey** | `C9bgkGvbz5MW9DJNZ4JFiPaexCmQJoeBrVwjneCF5avc` (`kid = "sf-ed25519-2026-q4"`) |
 | **Solana Programs (Pinocchio)** | `stamped_protocol`: `4F8FPYNNJNntb4RtfNxXm24X8Ypi3aHhiQKxnQfgAns8` · `stamped_gifts`: `8KNdq3FuYpdjkbsNvHaumkH1qTLFRsj3HHrYF9Zrqh1j` |
 | **Open-Source Packages** | `@stampedfi/sas-verifier` (`0.1.0`) · `@stampedfi/pixel-dna` (`0.1.0`) · `@stampedfi/mcp` (`0.2.0`) |
@@ -35,7 +35,7 @@ flowchart LR
         SVM["Pinocchio Programs (STP-1 & Gift Escrow)"]
     end
 
-    subgraph Core["STAMPED Labs Edge (stampedfi.com)"]
+    subgraph Core["StampedFi Edge (stampedfi.com)"]
         ATTEST["/api/safety/attest/{mint}"]
         VERIFY["/api/verify/stamp/{id}"]
         ICM["/api/market/icm"]

@@ -1,5 +1,5 @@
 /**
- * @stampedfi/sas-verifier — Official MIT Open-Source Cryptographic Verifier SDK by STAMPED Labs, Inc.
+ * @stampedfi/sas-verifier — Official MIT Open-Source Cryptographic Verifier SDK
  *
  * Verifies in <1ms offline (zero RPC calls, zero proprietary backend secrets):
  * 1. `stamped-call-v1` Stamped Conviction Call & Card Proofs + Deterministic Binary Card Genome (Solana Tx v1)

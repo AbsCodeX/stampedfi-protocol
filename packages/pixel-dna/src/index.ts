@@ -1,5 +1,5 @@
 /**
- * @stampedfi/pixel-dna — StampedFi Pixel-DNA Living Seal Engine (STP-1) by STAMPED Labs, Inc.
+ * @stampedfi/pixel-dna — StampedFi Pixel-DNA Living Seal Engine (STP-1)
  *
  * Proprietary media-binding engine that turns any StampedFi conviction card (PNG/JPEG/WebP/MP4 frame)
  * into a cryptographically verifiable banknote:
