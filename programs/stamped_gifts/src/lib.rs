@@ -1,5 +1,5 @@
 //! StampedFi Gift-a-Stamp V2 — Isolated Per-Gift Solana Escrow Program (Pinocchio)
-//! Issuer: STAMPED Labs, Inc. (stampedfi.com / stampedfi.io)
+//! Issuer: StampedFi (stampedfi.com / stampedfi.io)
 //!
 //! Zero Bubble-Map Design:
 //!   - Every gift gets its own deterministic 1-to-1 PDA seeded by `["sf-gift-v1", gift_id_16_bytes]`.
